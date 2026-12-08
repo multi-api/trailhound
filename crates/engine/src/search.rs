@@ -1108,6 +1108,11 @@ fn rank(ctx: &Ctx, rules: &[Rule], cands: Cands, k: usize, out: &mut Vec<(usize,
             // in full. Inside a segment the order is known from the column's
             // numbers and string ranks, so each segment first keeps its best
             // `want` candidates, and whatever ties with the last of them.
+            // A field no document has: every candidate ties, and there is
+            // nothing to read or to sort.
+            if fids.is_empty() {
+                return rank(ctx, rest, cands, k, out, need);
+            }
             let want = need - out.len();
             let mut cands = cands;
             if let [fid] = fids[..] {

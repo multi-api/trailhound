@@ -688,11 +688,16 @@ impl Index {
         Ok(None)
     }
 
-    pub fn list_documents(&self, offset: usize, limit: usize, filter: Option<&Value>) -> Result<(Vec<Value>, u64)> {
+    /// A page of documents in storage order, and how many match the filter.
+    /// The page is held in memory as a whole, so it may take at most
+    /// `max_bytes` as stored JSON: a larger one is refused, not cut short,
+    /// since a client that pages by `limit` would skip what was left out.
+    pub fn list_documents(&self, offset: usize, limit: usize, filter: Option<&Value>, max_bytes: usize) -> Result<(Vec<Value>, u64)> {
         let st = self.snapshot();
         let cands = universe(&st, filter)?;
         let total = cands.iter().map(|b| b.len()).sum();
         let mut out = Vec::new();
+        let mut bytes = 0usize;
         let mut skipped = 0usize;
         'outer: for (i, bm) in cands.iter().enumerate() {
             if skipped + bm.len() as usize <= offset {
@@ -707,7 +712,15 @@ impl Index {
                 if out.len() >= limit {
                     break 'outer;
                 }
-                out.push(st.segs[i].seg.doc(d)?);
+                let raw = st.segs[i].seg.doc_bytes(d)?;
+                bytes += raw.len();
+                if bytes > max_bytes && !out.is_empty() {
+                    return Err(Error::user(
+                        "invalid_document_limit",
+                        format!("The documents requested take more than {} MiB. Ask for fewer at a time with `limit` and `offset`: the first {} fit.", max_bytes >> 20, out.len()),
+                    ));
+                }
+                out.push(serde_json::from_slice(&raw)?);
             }
         }
         Ok((out, total))

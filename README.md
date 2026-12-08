@@ -337,7 +337,7 @@ The current format is `THSEG002`. Segments written as `THSEG001` (version 0.1.0)
 - `TRAILHOUND_TRACE=1` prints the time spent in each phase of each search to standard output. The server does not write an access log; take request logs from the proxy.
 - A document upload may be up to 256 MB; it is streamed to disk, not held in memory. Send larger imports as several requests; NDJSON is the cheapest format to parse.
 - Every other request body (searches, settings, id lists) may be up to 4 MB, and admin API bodies up to 64 KB.
-- A filter may nest `NOT` and parentheses up to 64 levels deep. A search may ask for up to 100 facets and use up to 10 words and 10 quoted phrases; a `multi-search` request may carry up to 100 queries.
+- A filter may nest `NOT` and parentheses up to 64 levels deep. A search may ask for up to 100 facets and use up to 10 words and 10 quoted phrases; a `multi-search` request may carry up to 100 queries. A page of documents from `GET /documents` may take up to 32 MiB as stored JSON; a larger one is refused with `invalid_document_limit`, so page with `limit` and `offset`. A tenant may have up to 100,000 tasks, or 64 MiB of them, waiting to be processed; further writes are answered `429` (`too_many_enqueued_tasks`) until some finish.
 - Each tenant keeps its last 10,000 finished tasks, or 32 MB of them, whichever is less; older ones are dropped.
 
 ## Configuration
