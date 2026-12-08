@@ -125,7 +125,7 @@ Every other write (settings, deletions, index creation) is the same without the 
 ### 2. The task log and its workers (`crates/server/src/platform.rs`)
 
 - `TaskStore` is the task list of one tenant: an append-only file of JSON lines, the newest line for a task id winning. It keeps the last 10,000 finished tasks or 32 MB of them and rewrites the file as it grows (`prune`, `compact`).
-- `Platform::open` starts a small pool of worker threads (half the cores, at least two) fed by a channel of tenants. `Platform::schedule` puts a tenant in the channel unless it is already there, so the tasks of one tenant run one at a time and in order, while different tenants run in parallel.
+- `Platform::open` starts a small pool of worker threads (half the cores, at least two) fed by a channel of tenants. `Platform::schedule` puts a tenant in the channel unless it is already there, so the tasks of one tenant run one at a time and in order, while different tenants run in parallel. A worker runs one task and puts the tenant back at the end of the channel when it has more, so a tenant with a long queue does not keep a worker from the others.
 - `Tenant::drain` takes the next task, records it as `processing`, runs it with `Tenant::run` (a panic becomes a failed task) and records the outcome with `fsync`.
 - **Replay.** On start, `TaskStore::load` puts back in the queue every task that was `enqueued` or `processing`, the latter flagged `retry`. Every task is written to be safe to run twice; `Manifest::applied_task` and the `retry` flag cover the cases where the first run had already taken effect (an index that now exists, a payload file that is already gone).
 

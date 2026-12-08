@@ -494,7 +494,8 @@ impl Tenant {
         !self.tasks.lock().unwrap().queue.is_empty()
     }
 
-    fn drain(&self) {
+    /// Runs the task that has waited longest, if there is one.
+    fn run_next(&self) {
         loop {
             let mut task = {
                 let mut store = self.tasks.lock().unwrap();
@@ -527,6 +528,7 @@ impl Tenant {
             release_memory();
             task.kind.slim();
             self.tasks.lock().unwrap().finish(task);
+            return;
         }
     }
 
@@ -592,15 +594,28 @@ impl Tenant {
                         Err(_) if task.retry => return Ok(json!({})),
                         Err(e) => return Err(ApiError::internal(format!("payload unavailable: {e}"))),
                     };
-                    self.check_document_quota(task.details["receivedDocuments"].as_u64().unwrap_or(0), file.metadata().map_or(0, |m| m.len()))?;
+                    self.check_document_quota(0, file.metadata().map_or(0, |m| m.len()))?;
                     let ix = self.index_or_create(&uid, task.uid)?;
+                    // The quota is on the documents the tenant ends up with.
+                    // A document sent again replaces the stored one, so how
+                    // many are new is only known once they have been read:
+                    // the index is told how many it may hold, and refuses
+                    // the write, leaving nothing behind, if it would pass it.
+                    let quota = self.meta.read().unwrap().quotas.max_documents;
+                    let room = quota.map(|max| {
+                        let elsewhere = self.usage()["documents"].as_u64().unwrap_or(0).saturating_sub(ix.stats().number_of_documents);
+                        max.saturating_sub(elsewhere)
+                    });
                     // One line, one document: the payload is never in memory as a whole.
                     let mut docs = BufReader::with_capacity(1 << 20, file).lines().filter_map(|line| match line {
                         Ok(l) if l.trim().is_empty() => None,
                         Ok(l) => Some(Ok(l)),
                         Err(e) => Some(Err(e.into())),
                     });
-                    let n = ix.add_documents_stream(&mut docs, primary_key.clone(), *partial, task.uid)?;
+                    let n = ix.add_documents_stream(&mut docs, primary_key.clone(), *partial, task.uid, room).map_err(|e| match (&e, quota) {
+                        (trailhound_engine::Error::User { code: "quota_exceeded", .. }, Some(max)) => ApiError::new(StatusCode::FORBIDDEN, "quota_exceeded", format!("This plan allows at most {max} documents.")),
+                        _ => e.into(),
+                    })?;
                     self.docs_indexed.fetch_add(n, Ordering::Relaxed);
                     self.usage_dirty.store(true, Ordering::Relaxed);
                     Ok(json!({ "indexedDocuments": n }))
@@ -725,18 +740,20 @@ impl Platform {
         let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2));
         for i in 0..workers {
             let rx = rx.clone();
+            let again = tx.clone();
             std::thread::Builder::new()
                 .name(format!("trailhound-worker-{i}"))
                 .spawn(move || loop {
                     let next = rx.lock().unwrap().recv();
                     let Ok(tenant) = next else { return };
-                    loop {
-                        tenant.drain();
-                        tenant.scheduled.store(false, Ordering::SeqCst);
-                        // A task may have arrived between the last check and the flag reset.
-                        if !tenant.has_enqueued() || tenant.scheduled.swap(true, Ordering::SeqCst) {
-                            break;
-                        }
+                    // One task, then the tenant goes to the back of the line:
+                    // a tenant with a long queue takes turns with the others
+                    // instead of holding a worker until it is done.
+                    tenant.run_next();
+                    tenant.scheduled.store(false, Ordering::SeqCst);
+                    // A task may have arrived between the last check and the flag reset.
+                    if tenant.has_enqueued() && !tenant.scheduled.swap(true, Ordering::SeqCst) {
+                        let _ = again.send(tenant);
                     }
                 })
                 .map_err(|e| ApiError::internal(e.to_string()))?;

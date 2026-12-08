@@ -406,7 +406,7 @@ impl Index {
     /// Add or replace documents. With `partial`, the fields of an incoming
     /// document are merged into the stored document with the same id.
     pub fn add_documents(&self, docs: Vec<Value>, pk_hint: Option<String>, partial: bool, task: u64) -> Result<u64> {
-        self.add_documents_stream(&mut docs.into_iter().map(|d| Ok(d.to_string())), pk_hint, partial, task)
+        self.add_documents_stream(&mut docs.into_iter().map(|d| Ok(d.to_string())), pk_hint, partial, task, None)
     }
 
     /// Like `add_documents`, reading one JSON document per item. Documents
@@ -414,7 +414,11 @@ impl Index {
     /// hash of their id, each thread parsing its share and building its own
     /// segments; nothing becomes visible until the single commit at the end,
     /// and an error leaves the index untouched.
-    pub fn add_documents_stream(&self, docs: &mut dyn Iterator<Item = Result<String>>, pk_hint: Option<String>, partial: bool, task: u64) -> Result<u64> {
+    ///
+    /// With `max_docs`, the write is refused when the index would hold more
+    /// documents than that once it is in. Only then is it known how many of
+    /// the documents sent are new and how many replace one already stored.
+    pub fn add_documents_stream(&self, docs: &mut dyn Iterator<Item = Result<String>>, pk_hint: Option<String>, partial: bool, task: u64, max_docs: Option<u64>) -> Result<u64> {
         let _w = self.wlock.lock().unwrap();
         let st = self.snapshot();
         let mut manifest = st.manifest.clone();
@@ -504,6 +508,15 @@ impl Index {
             } else {
                 s.seg.mark_obsolete();
             }
+        }
+        let after: u64 = segs.iter().map(|s| s.live_count()).sum();
+        if max_docs.is_some_and(|max| after > max) {
+            // Nothing was committed: the segments just written are dropped.
+            let known: Vec<u64> = st.segs.iter().map(|s| s.seg.id).collect();
+            for s in segs.iter().filter(|s| !known.contains(&s.seg.id)) {
+                s.seg.mark_obsolete();
+            }
+            return Err(Error::user("quota_exceeded", format!("The index would hold {after} documents.")));
         }
         self.commit(manifest, segs, task)?;
         self.maybe_merge(task)?;

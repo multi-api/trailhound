@@ -780,3 +780,32 @@ fn sorting_by_a_field_no_document_has() {
         assert_eq!(plain["estimatedTotalHits"], sorted["estimatedTotalHits"]);
     }
 }
+
+/// A limit on the documents an index may hold counts what it ends up with:
+/// sending stored documents again is not growth, and a refused write leaves
+/// the index and its folder as they were.
+#[test]
+fn a_document_limit_counts_what_the_index_ends_up_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = Index::create(dir.path(), "n", Some("id".into()), 0).unwrap();
+    let docs = |from: u64, to: u64, word: &str| (from..to).map(move |i| Ok(json!({"id": i, "text": format!("{word} {i}")}).to_string())).collect::<Vec<_>>();
+    let add = |lines: Vec<trailhound_engine::Result<String>>, task: u64| index.add_documents_stream(&mut lines.into_iter(), None, false, task, Some(100));
+    let files = || std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(add(docs(0, 100, "first"), 1).unwrap(), 100);
+    // The same hundred again, changed: all replacements.
+    assert_eq!(add(docs(0, 100, "second"), 2).unwrap(), 100);
+    assert_eq!(index.stats().number_of_documents, 100);
+    // Ninety-nine replacements and one new document: one too many.
+    let before = files();
+    let err = add(docs(1, 101, "third"), 3).unwrap_err();
+    assert!(matches!(err, trailhound_engine::Error::User { code: "quota_exceeded", .. }), "{err}");
+    assert_eq!(index.stats().number_of_documents, 100);
+    assert_eq!(files(), before, "a refused write left files behind");
+    let res = index.search(&q(json!({"q": "third"}))).unwrap();
+    assert_eq!(res["estimatedTotalHits"], 0);
+    assert_eq!(index.search(&q(json!({"q": "second"}))).unwrap()["estimatedTotalHits"], 100);
+    // Room is made by deleting, and the write then fits.
+    index.delete_documents(&["0".to_string()], 4).unwrap();
+    assert_eq!(add(docs(1, 101, "fourth"), 5).unwrap(), 100);
+    assert_eq!(index.stats().number_of_documents, 100);
+}

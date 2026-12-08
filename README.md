@@ -128,7 +128,7 @@ There are three kinds of key:
 
 A tenant can create more keys with `POST /keys`, exactly as in Meilisearch, limited to a set of actions and indexes.
 
-**Quotas** are per tenant: maximum number of indexes, of documents and of bytes on disk. A write that would exceed one is accepted like any other and its task then fails with a `quota_exceeded` error; searches keep working. For the disk quota, an upload counts at its uploaded size, which is more than it takes once indexed, so a tenant cannot get past the quota in one large write. A **suspended** tenant is refused on every request until it is resumed, and its data is kept.
+**Quotas** are per tenant: maximum number of indexes, of documents and of bytes on disk. A write that would exceed one is accepted like any other and its task then fails with a `quota_exceeded` error; searches keep working. The document quota counts the documents the tenant would hold after the write, so replacing documents already stored does not use it up. For the disk quota, an upload counts at its uploaded size, which is more than it takes once indexed, so a tenant cannot get past the quota in one large write. A **suspended** tenant is refused on every request until it is resumed, and its data is kept.
 
 **If you only need one tenant,** start the server with `--master-key`. It creates a tenant called `default` with that key, which makes Trailhound a drop-in replacement for a single Meilisearch instance started with the same master key.
 
