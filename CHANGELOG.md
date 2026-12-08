@@ -14,6 +14,11 @@ Data kept through a bad start, and limits on what a request can make the server 
 - A tenant may have 100,000 tasks, or 64 MiB of tasks, waiting to be processed; past that a write is answered `429` with the code `too_many_enqueued_tasks` until some finish. Waiting tasks are held in memory with their request.
 - Uploads waiting to be indexed count towards the storage quota when a new upload starts.
 
+The document quota counts what the index holds, and tenants take turns in the task queue.
+
+- A write is checked against `maxDocuments` by the number of documents the tenant would hold once it is in. Every document sent used to count as a new one, so sending again documents already stored, which is how most integrations update an index, failed with `quota_exceeded` once the tenant was past half its quota. A write that would go over the quota still fails and leaves the index as it was.
+- A worker runs one task of a tenant and then sends the tenant to the back of the line when it has more waiting. It used to run every task the tenant had before taking another tenant, so with as many busy tenants as workers the others waited until one of them ran dry. The tasks of one tenant still run one at a time and in order.
+
 Compatibility with the official Meilisearch clients for Python, Go and PHP and with Laravel Scout, each now tested on every commit next to the JavaScript one.
 
 - A path with a trailing slash is the same route as without it. `GET /tasks/` and `GET /keys/`, which is how `meilisearch-php` lists tasks and keys, answered `404`.
