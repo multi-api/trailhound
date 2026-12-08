@@ -4,6 +4,16 @@ All notable changes to Trailhound are recorded here. The project follows [semant
 
 ## Unreleased
 
+Data kept through a bad start, and limits on what a request can make the server hold in memory.
+
+- The server refuses to start when `platform.json` exists and cannot be read or parsed, and leaves the file as it is. It used to start with no tenants and a new admin key, and save that over the file.
+- A tenant that fails to load is no longer dropped from `platform.json`: it is not served during that run, and its key, quotas and data are kept for the next start.
+- A tenant whose `keys.json` is damaged, or whose `tasks.log` cannot be read or has a damaged line before the last one, is not loaded, instead of starting with no keys or an empty task history and writing that over the file. A torn last line in the log, which a crash can leave, is still skipped.
+- `GET /indexes/:uid/documents` and `POST /indexes/:uid/documents/fetch` refuse a page that takes more than 32 MiB as stored JSON, with `invalid_document_limit` and the number of documents that fit. A very large `limit` used to build the whole index in memory.
+- Sorting by a nested name under a sortable attribute that no document has (`sort: ["price.x:asc"]`) no longer builds and sorts a list of every candidate.
+- A tenant may have 100,000 tasks, or 64 MiB of tasks, waiting to be processed; past that a write is answered `429` with the code `too_many_enqueued_tasks` until some finish. Waiting tasks are held in memory with their request.
+- Uploads waiting to be indexed count towards the storage quota when a new upload starts.
+
 Compatibility with the official Meilisearch clients for Python, Go and PHP and with Laravel Scout, each now tested on every commit next to the JavaScript one.
 
 - A path with a trailing slash is the same route as without it. `GET /tasks/` and `GET /keys/`, which is how `meilisearch-php` lists tasks and keys, answered `404`.

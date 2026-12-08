@@ -206,7 +206,7 @@ async fn fetch_documents(auth: Auth, uid: String, opts: Value) -> R {
         Value::Null => None,
         f => Some(f.clone()),
     };
-    let (docs, total) = blocking(move || Ok(ix.list_documents(offset, limit, filter.as_ref())?)).await?;
+    let (docs, total) = blocking(move || Ok(ix.list_documents(offset, limit, filter.as_ref(), MAX_FETCH_BYTES)?)).await?;
     let results: Vec<Value> = docs.into_iter().map(|d| pick_fields(d, fields.as_ref())).collect();
     ok(json!({ "results": results, "offset": offset, "limit": limit, "total": total }))
 }
@@ -242,6 +242,10 @@ async fn get_document(auth: Auth, Path((uid, id)): Path<(String, String)>, Query
 /// Queries one `multi-search` request may carry.
 const MAX_MULTI_SEARCH_QUERIES: usize = 100;
 
+/// Largest page of documents `GET /documents` returns, as stored JSON. The
+/// page is built in memory, where it takes a few times that.
+const MAX_FETCH_BYTES: usize = 32 * 1024 * 1024;
+
 /// Largest accepted document payload.
 const MAX_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -260,7 +264,9 @@ async fn write_documents(p: Arc<Platform>, auth: Auth, uid: String, params: Hash
     let primary_key = params.get("primaryKey").cloned();
     let tenant = auth.tenant.clone();
     // A tenant already over its quota is told before it uploads anything.
-    tenant.check_document_quota(0, 0)?;
+    // Uploads still waiting to be indexed count towards the storage quota.
+    tenant.check_document_quota(0, tenant.pending_payload_bytes())?;
+    tenant.check_pending()?;
     let id = Uuid::new_v4().simple().to_string();
     // The body goes to disk as it arrives and is checked from there, one
     // document at a time: the memory a request needs does not grow with it.

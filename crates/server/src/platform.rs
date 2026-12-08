@@ -17,6 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use uuid::Uuid;
 
+/// Tasks one tenant may have waiting, and the bytes they may take in memory.
+/// Uploaded documents wait on disk and take a few hundred bytes here; lists of
+/// ids and settings are held whole.
+const MAX_PENDING_TASKS: usize = 100_000;
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 const KEPT_FINISHED_TASKS: usize = 10_000;
 /// Finished tasks are also dropped, oldest first, past this many bytes.
 const KEPT_FINISHED_BYTES: usize = 32 * 1024 * 1024;
@@ -57,6 +62,16 @@ pub fn release_memory() {
 
 pub fn new_key() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// A file's contents, or `None` when there is no such file. Any other
+/// failure is an error: "cannot read" must not be taken for "empty".
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, ApiError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ApiError::internal(format!("cannot read {}: {e}", path.display()))),
+    }
 }
 
 pub fn valid_uid(uid: &str) -> bool {
@@ -184,6 +199,8 @@ pub struct TaskStore {
     /// Finished tasks, oldest first, and the bytes they take.
     finished: VecDeque<u64>,
     finished_bytes: usize,
+    /// Bytes of the tasks waiting in `queue`, as they are in the log.
+    pending_bytes: usize,
     /// Size of the log file, and the size at which it is next rewritten.
     log_bytes: u64,
     compact_at: u64,
@@ -192,24 +209,37 @@ pub struct TaskStore {
 impl TaskStore {
     fn load(path: &Path) -> std::io::Result<TaskStore> {
         let mut tasks: BTreeMap<u64, Task> = BTreeMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            // A torn last line (crash mid-append) fails to parse and is skipped.
-            for line in text.lines() {
-                if let Ok(task) = serde_json::from_str::<Task>(line) {
+        // Only a missing log is an empty one. A log that cannot be read holds
+        // writes that were accepted: loading stops, and the file is kept.
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut lines = bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).peekable();
+        while let Some(line) = lines.next() {
+            match serde_json::from_slice::<Task>(line) {
+                Ok(task) => {
                     tasks.insert(task.uid, task);
                 }
+                // A torn last line (crash mid-append) is skipped.
+                Err(_) if lines.peek().is_none() => {}
+                Err(e) => return Err(std::io::Error::other(format!("{}: a line in the middle of the log is damaged: {e}", path.display()))),
             }
         }
         let next = tasks.keys().next_back().map_or(0, |u| u + 1);
         let mut queue = VecDeque::new();
         let mut finished = VecDeque::new();
         let mut finished_bytes = 0;
+        let mut pending_bytes = 0;
         for task in tasks.values_mut() {
             if task.status == "processing" {
                 task.status = "enqueued".into();
                 task.retry = true;
             }
             if task.status == "enqueued" {
+                task.size = serde_json::to_vec(task)?.len();
+                pending_bytes += task.size;
                 queue.push_back(task.uid);
             } else {
                 task.kind.slim();
@@ -219,7 +249,7 @@ impl TaskStore {
             }
         }
         let log = OpenOptions::new().create(true).append(true).open(path)?;
-        let mut store = TaskStore { tasks, queue, next, path: path.to_path_buf(), log, finished, finished_bytes, log_bytes: 0, compact_at: 0 };
+        let mut store = TaskStore { tasks, queue, next, path: path.to_path_buf(), log, finished, finished_bytes, pending_bytes, log_bytes: 0, compact_at: 0 };
         store.prune();
         store.compact()?;
         Ok(store)
@@ -234,6 +264,21 @@ impl TaskStore {
         }
         self.log_bytes += line.len() as u64;
         Ok(line.len())
+    }
+
+    /// Refuses a new task while too much work is waiting. A waiting task is
+    /// held in memory with its request (a list of ids, a settings patch), so
+    /// without a limit a tenant that writes faster than it is indexed grows
+    /// the process until the system stops it.
+    fn check_pending(&self) -> Result<(), ApiError> {
+        if self.queue.len() >= MAX_PENDING_TASKS || self.pending_bytes >= MAX_PENDING_BYTES {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_enqueued_tasks",
+                format!("{} tasks are waiting to be processed. Wait for some of them to finish before sending more.", self.queue.len()),
+            ));
+        }
+        Ok(())
     }
 
     /// Record a task's outcome, then keep the history and the log bounded.
@@ -296,7 +341,13 @@ impl Tenant {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let keys: Vec<ApiKey> = std::fs::read(dir.join("keys.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // A tenant with no keys file has no keys; one whose file is damaged
+        // is not loaded, since saving a key would write over the others.
+        let keys_path = dir.join("keys.json");
+        let keys: Vec<ApiKey> = match read_if_present(&keys_path)? {
+            None => Vec::new(),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| ApiError::internal(format!("{} is not valid: {e}", keys_path.display())))?,
+        };
         let mut indexes = BTreeMap::new();
         for entry in std::fs::read_dir(dir.join("indexes"))?.flatten() {
             let path = entry.path();
@@ -396,6 +447,7 @@ impl Tenant {
     pub fn enqueue(self: &Arc<Self>, platform: &Platform, index_uid: Option<&str>, kind: Kind, details: Value) -> Result<Value, ApiError> {
         let task = {
             let mut store = self.tasks.lock().unwrap();
+            store.check_pending()?;
             let task = Task {
                 uid: store.next,
                 index_uid: index_uid.map(|s| s.to_string()),
@@ -410,10 +462,11 @@ impl Tenant {
                 retry: false,
                 size: 0,
             };
-            store.append(&task, true)?;
+            let size = store.append(&task, true)?;
             store.next += 1;
             store.queue.push_back(task.uid);
-            store.tasks.insert(task.uid, task.clone());
+            store.pending_bytes += size;
+            store.tasks.insert(task.uid, Task { size, ..task.clone() });
             task
         };
         platform.schedule(self);
@@ -426,6 +479,17 @@ impl Tenant {
         }))
     }
 
+    /// Refuses more work while too much is waiting; see `TaskStore::check_pending`.
+    pub fn check_pending(&self) -> Result<(), ApiError> {
+        self.tasks.lock().unwrap().check_pending()
+    }
+
+    /// Bytes of the uploads received and not indexed yet.
+    pub fn pending_payload_bytes(&self) -> u64 {
+        let Ok(entries) = std::fs::read_dir(self.dir.join("payloads")) else { return 0 };
+        entries.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
+    }
+
     fn has_enqueued(&self) -> bool {
         !self.tasks.lock().unwrap().queue.is_empty()
     }
@@ -436,10 +500,12 @@ impl Tenant {
                 let mut store = self.tasks.lock().unwrap();
                 let Some(uid) = store.queue.pop_front() else { return };
                 let Some(task) = store.tasks.get_mut(&uid) else { continue };
+                let size = std::mem::take(&mut task.size);
                 task.status = "processing".into();
                 task.started_at = Some(now_rfc3339());
                 let snapshot = task.clone();
                 let _ = store.append(&snapshot, false);
+                store.pending_bytes = store.pending_bytes.saturating_sub(size);
                 snapshot
             };
             let started = std::time::Instant::now();
@@ -621,6 +687,9 @@ pub struct Platform {
     pub dir: PathBuf,
     pub admin_key: String,
     pub tenants: RwLock<BTreeMap<String, Arc<Tenant>>>,
+    /// Tenants that could not be loaded at this start. They are written back
+    /// to `platform.json` as they were, so a passing fault does not lose them.
+    unloaded: Vec<TenantMeta>,
     keymap: RwLock<KeyMap>,
     tx: Mutex<mpsc::Sender<Arc<Tenant>>>,
 }
@@ -628,16 +697,27 @@ pub struct Platform {
 impl Platform {
     pub fn open(dir: &Path, admin_key: Option<String>, master_key: Option<String>) -> Result<Arc<Platform>, ApiError> {
         std::fs::create_dir_all(dir.join("tenants"))?;
-        let file: PlatformFile = std::fs::read(dir.join("platform.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // The file names every tenant and its key. A missing one is a new data
+        // folder; one that cannot be read or understood must stop the server,
+        // which would otherwise start with no tenants and save that over it.
+        let path = dir.join("platform.json");
+        let file: PlatformFile = match read_if_present(&path)? {
+            None => PlatformFile::default(),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| ApiError::internal(format!("{} is not valid: {e}. Fix it or restore it from a backup; it was left untouched", path.display())))?,
+        };
         let admin_key = admin_key.unwrap_or_else(|| if file.admin_key.is_empty() { new_key() } else { file.admin_key.clone() });
         let mut tenants = BTreeMap::new();
+        let mut unloaded = Vec::new();
         for meta in file.tenants {
             let id = meta.id.clone();
-            match Tenant::load(dir.join("tenants").join(&id), meta) {
+            match Tenant::load(dir.join("tenants").join(&id), meta.clone()) {
                 Ok(t) => {
                     tenants.insert(id, Arc::new(t));
                 }
-                Err(e) => eprintln!("[trailhound] cannot load tenant {id}: {}", e.message),
+                Err(e) => {
+                    eprintln!("[trailhound] cannot load tenant {id}: {}. It is not served; its key, quotas and data are kept for the next start", e.message);
+                    unloaded.push(meta);
+                }
             }
         }
         let (tx, rx) = mpsc::channel::<Arc<Tenant>>();
@@ -661,7 +741,7 @@ impl Platform {
                 })
                 .map_err(|e| ApiError::internal(e.to_string()))?;
         }
-        let platform = Arc::new(Platform { dir: dir.to_path_buf(), admin_key, tenants: RwLock::new(tenants), keymap: RwLock::new(HashMap::new()), tx: Mutex::new(tx) });
+        let platform = Arc::new(Platform { dir: dir.to_path_buf(), admin_key, tenants: RwLock::new(tenants), unloaded, keymap: RwLock::new(HashMap::new()), tx: Mutex::new(tx) });
         if let Some(master) = master_key {
             // Single-tenant mode: behave like one Meilisearch instance.
             let existing = platform.tenant("default");
@@ -688,7 +768,8 @@ impl Platform {
     }
 
     pub fn save(&self) -> Result<(), ApiError> {
-        let tenants = self.tenants.read().unwrap().values().map(|t| t.meta.read().unwrap().clone()).collect();
+        let mut tenants: Vec<TenantMeta> = self.tenants.read().unwrap().values().map(|t| t.meta.read().unwrap().clone()).collect();
+        tenants.extend(self.unloaded.iter().cloned());
         let file = PlatformFile { admin_key: self.admin_key.clone(), tenants };
         atomic_write(&self.dir.join("platform.json"), &serde_json::to_vec_pretty(&file)?)?;
         Ok(())

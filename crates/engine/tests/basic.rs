@@ -106,7 +106,7 @@ fn many_batches_merge_and_stay_consistent() {
     assert!(stats.segments <= 9, "segments: {}", stats.segments);
     let res = index.search(&q(json!({"q": "documento", "limit": 1}))).unwrap();
     assert_eq!(res["estimatedTotalHits"], 29 * 25 + 50);
-    let (docs, total) = index.list_documents(10, 5, None).unwrap();
+    let (docs, total) = index.list_documents(10, 5, None, usize::MAX).unwrap();
     assert_eq!((docs.len(), total), (5, 29 * 25 + 50));
     // Corrupting a stored block must be detected, not served.
     let seg = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "seg")).unwrap();
@@ -115,7 +115,7 @@ fn many_batches_merge_and_stay_consistent() {
     bytes[20] ^= 0xff;
     std::fs::write(&seg, bytes).unwrap();
     let index = Index::open(dir.path()).unwrap();
-    assert!(index.list_documents(0, 100_000, None).is_err());
+    assert!(index.list_documents(0, 100_000, None, usize::MAX).is_err());
 }
 
 #[test]
@@ -746,5 +746,37 @@ fn bounds_on_a_field_with_several_numbers() {
     for (filter, keep) in [("n >= 800", (|n| n >= 800) as fn(u64) -> bool), ("n < 10", |n| n < 10), ("n 20 TO 30", |n| (20..=30).contains(&n))] {
         let matching: Vec<&Value> = docs.iter().filter(|d| numbers(d).into_iter().any(keep)).collect();
         assert_sorted(&index, &matching, Some(filter), &["n"], "several numbers");
+    }
+}
+
+/// A page of documents is built in memory: one that would take more than the
+/// caller allows is refused, and says how many fit.
+#[test]
+fn a_page_of_documents_has_a_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = Index::create(dir.path(), "n", Some("id".into()), 0).unwrap();
+    let docs: Vec<Value> = (0..200u64).map(|i| json!({"id": i, "text": "x".repeat(1000)})).collect();
+    index.add_documents(docs, None, false, 1).unwrap();
+    let (page, total) = index.list_documents(0, 50, None, 100_000).unwrap();
+    assert_eq!((page.len(), total), (50, 200));
+    let err = index.list_documents(0, 200, None, 100_000).unwrap_err();
+    assert!(matches!(err, trailhound_engine::Error::User { code: "invalid_document_limit", .. }), "{err}");
+    // A single document larger than the limit is still returned.
+    assert_eq!(index.list_documents(0, 1, None, 10).unwrap().0.len(), 1);
+}
+
+/// Sorting by a field that no document has leaves the order to the other
+/// rules, and gives what the same search gives without the sort.
+#[test]
+fn sorting_by_a_field_no_document_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = setup(dir.path());
+    for query in [json!({"q": ""}), json!({"q": "the"}), json!({"q": "", "filter": "year > 1990"})] {
+        let plain = index.search(&q(query.clone())).unwrap();
+        let mut sorted = query.clone();
+        sorted["sort"] = json!(["year.missing:asc"]);
+        let sorted = index.search(&q(sorted)).unwrap();
+        assert_eq!(titles(&plain), titles(&sorted), "{query}");
+        assert_eq!(plain["estimatedTotalHits"], sorted["estimatedTotalHits"]);
     }
 }
