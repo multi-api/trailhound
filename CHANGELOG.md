@@ -4,6 +4,10 @@ All notable changes to Trailhound are recorded here. The project follows [semant
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-22
+
+**Upgrading from 0.1.0.** A data folder from 0.1.0 opens as it is. Back it up first: this version writes segments in a new format, `THSEG002`, and once it has written to a folder, 0.1.0 refuses it.
+
 Data kept through a bad start, and limits on what a request can make the server hold in memory.
 
 - The server refuses to start when `platform.json` exists and cannot be read or parsed, and leaves the file as it is. It used to start with no tenants and a new admin key, and save that over the file.

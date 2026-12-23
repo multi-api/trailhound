@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "trailhound"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "trailhound-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "crc32fast",

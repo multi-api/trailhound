@@ -8,7 +8,7 @@
 
 Trailhound gives you typo-tolerant, filterable, sortable full-text search over JSON documents. It speaks the Meilisearch HTTP API, so the official Meilisearch SDKs work against it, and it is built for one thing Meilisearch is not: running many customers on a small machine.
 
-- **Small.** Indexes live on disk in memory-mapped files. One million Wikipedia articles are indexed in 224 MB of RAM and kept in 660 MB of disk, where Meilisearch needs 7 GB of RAM and 6.5 GB of disk; at rest the server holds 9 MB. The price is speed under load: on the same data Meilisearch answers up to two and a half times as many searches, with a much better latency tail. ([Measurements](#comparison-with-meilisearch-1580))
+- **Small.** Indexes live on disk in memory-mapped files. One million Wikipedia articles are indexed in 111 MB of RAM and kept in 650 MB of disk, where Meilisearch needs 7 GB of RAM and 6.5 GB of disk; at rest the server holds 6 MB. The price is speed under load: on the same data Meilisearch answers up to two and a half times as many searches, with a much better latency tail. ([Measurements](#comparison-with-meilisearch-1580))
 - **Multi-tenant.** One server holds many isolated tenants, each with its own indexes, API keys, quotas and usage counters.
 - **Compatible.** Indexes, documents, search, settings, tasks and keys follow the Meilisearch API, and results are ranked by the same rules in the same order.
 - **Careful with data.** Documents come back byte for byte as they went in, every block on disk is checksummed, and writes survive a crash or power cut.
@@ -16,7 +16,7 @@ Trailhound gives you typo-tolerant, filterable, sortable full-text search over J
 
 Trailhound is an independent implementation and is not affiliated with Meilisearch.
 
-> **Status: 0.1.** The API listed under [API compatibility](#api-compatibility) is tested against the official JavaScript, Python, Go and PHP SDKs and against Laravel Scout on every commit. Several Meilisearch features are not implemented and the on-disk format may still change between minor versions; read [What is missing](#what-is-missing) and [Running in production](#running-in-production) before you depend on it.
+> **Status: 0.2.** The API listed under [API compatibility](#api-compatibility) is tested against the official JavaScript, Python, Go and PHP SDKs and against Laravel Scout on every commit. Several Meilisearch features are not implemented and the on-disk format may still change between minor versions; read [What is missing](#what-is-missing) and [Running in production](#running-in-production) before you depend on it.
 
 ## Contents
 
@@ -37,7 +37,7 @@ Trailhound is an independent implementation and is not affiliated with Meilisear
 With Docker, using the published image (x86-64 and ARM64):
 
 ```sh
-docker run -d --name trailhound -p 127.0.0.1:7700:7700 -v trailhound-data:/data ghcr.io/multi-api/trailhound:0.1.0
+docker run -d --name trailhound -p 127.0.0.1:7700:7700 -v trailhound-data:/data ghcr.io/multi-api/trailhound:0.2.0
 docker exec trailhound cat /data/platform.json     # shows the admin key
 ```
 
@@ -215,7 +215,7 @@ This Compose file is a working starting point: it binds the port to `127.0.0.1` 
 ```yaml
 services:
   trailhound:
-    image: ghcr.io/multi-api/trailhound:0.1.0
+    image: ghcr.io/multi-api/trailhound:0.2.0
     restart: unless-stopped
     ports:
       - "127.0.0.1:7700:7700"
@@ -556,7 +556,7 @@ Things to keep in mind:
 - **The load generator** is a Python script on the same machine and competes with the server for CPU; under the 512 MB limit only the server is held to two cores.
 - **The documents are short.** They are the opening of each article, up to 1,000 characters. Whole articles, which are several times longer, were not measured.
 - **Not tested:** ARM; searches while documents are being written; updates and deletions at this scale; facets (this data has no field to facet on); highlighting and cropping; more than eight tenants; and Meilisearch with any setting other than the ones named above.
-- The figures are for the code in this repository on the dates above. Typo tolerance, sorting, range filters, memory at rest and merging were changed while taking them (see the [changelog](CHANGELOG.md)); version 0.1.0 is slower and uses more memory than these tables say.
+- The figures are for the code in this repository on the dates above. Typo tolerance, sorting, range filters, memory at rest and merging were changed while taking them (see the [changelog](CHANGELOG.md)) and are in version 0.2.0; version 0.1.0 is slower and uses more memory than these tables say.
 
 ### Synthetic documents
 

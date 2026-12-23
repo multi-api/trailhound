@@ -12,7 +12,7 @@ body:
     attributes:
       label: Trailhound version
       description: The `engine` field of `GET /version`, or the image tag.
-      placeholder: trailhound 0.1.0
+      placeholder: trailhound 0.2.0
     validations:
       required: true
   - type: input
