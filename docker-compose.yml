@@ -1,7 +1,7 @@
 services:
   trailhound:
     build: .
-    image: trailhound:0.1.0
+    image: trailhound:0.2.0
     container_name: trailhound
     restart: unless-stopped
     # Only reachable from this machine. Put a TLS proxy in front to expose it.
